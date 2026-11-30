@@ -7,6 +7,8 @@ import {
   VolumeX,
   HelpCircle,
   Settings,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 import { CONFIG, DifficultyMode, EnemyTemplate, WeaponCategory } from './game/config';
 import {
@@ -442,6 +444,8 @@ interface ExplorationDialogueOverlayProps {
   onDismissLogOverlay: () => void;
 }
 
+const MAX_VISIBLE_INTERACTION_CHOICES = 5;
+
 function ExplorationDialogueOverlay({
   interactionMenu,
   logOverlayVisible,
@@ -449,54 +453,157 @@ function ExplorationDialogueOverlay({
   onHoverChoice,
   onDismissLogOverlay,
 }: ExplorationDialogueOverlayProps) {
+  const [scrollOffset, setScrollOffset] = useState(0);
+
+  const totalChoices = interactionMenu?.choices.length ?? 0;
+  const maxScrollOffset = Math.max(0, totalChoices - MAX_VISIBLE_INTERACTION_CHOICES);
+  const clampedOffset = Math.min(scrollOffset, maxScrollOffset);
+
+  useEffect(() => {
+    if (!interactionMenu) {
+      setScrollOffset(0);
+      return;
+    }
+    const limit = Math.max(0, interactionMenu.choices.length - MAX_VISIBLE_INTERACTION_CHOICES);
+    const idx = interactionMenu.selectedIndex;
+    setScrollOffset((prev) => {
+      let next = Math.min(prev, limit);
+      if (idx < next) next = idx;
+      else if (idx >= next + MAX_VISIBLE_INTERACTION_CHOICES) {
+        next = idx - MAX_VISIBLE_INTERACTION_CHOICES + 1;
+      }
+      return Math.max(0, Math.min(next, limit));
+    });
+  }, [interactionMenu?.title, interactionMenu?.selectedIndex, interactionMenu?.choices.length]);
+
   if (!interactionMenu && !logOverlayVisible) return null;
 
   const rawSpeaker = (interactionMenu?.title || 'NHẬT KÝ HÀNH TRÌNH').trim();
   const firstChar = rawSpeaker.charAt(0).toUpperCase();
   const restChars = rawSpeaker.slice(1).toUpperCase();
 
+  const hasOverflow = totalChoices > MAX_VISIBLE_INTERACTION_CHOICES;
+  const canScrollUp = clampedOffset > 0;
+  const canScrollDown = clampedOffset < maxScrollOffset;
+  const visibleChoices = interactionMenu
+    ? interactionMenu.choices.slice(clampedOffset, clampedOffset + MAX_VISIBLE_INTERACTION_CHOICES)
+    : [];
+
+  const handleScrollUp = () => {
+    if (!interactionMenu || !canScrollUp) return;
+    const nextOffset = Math.max(0, clampedOffset - 1);
+    setScrollOffset(nextOffset);
+    if (interactionMenu.selectedIndex >= nextOffset + MAX_VISIBLE_INTERACTION_CHOICES) {
+      onHoverChoice(nextOffset + MAX_VISIBLE_INTERACTION_CHOICES - 1);
+    }
+  };
+
+  const handleScrollDown = () => {
+    if (!interactionMenu || !canScrollDown) return;
+    const nextOffset = Math.min(maxScrollOffset, clampedOffset + 1);
+    setScrollOffset(nextOffset);
+    if (interactionMenu.selectedIndex < nextOffset) {
+      onHoverChoice(nextOffset);
+    }
+  };
+
   return (
     <div className="absolute inset-x-4 bottom-8 z-30">
       {/* Docked Right-Side Choice Window (Flush above the right side of the bottom dialogue box) */}
       {interactionMenu ? (
-        <div className="ml-auto w-fit min-w-[310px] max-w-[540px] mb-[2px] df-panel px-3.5 py-2.5 space-y-1">
-          {interactionMenu.choices.map((choice, idx) => {
-            const isSelected = idx === interactionMenu.selectedIndex;
-            return (
+        <div
+          onWheel={(e) => {
+            if (!hasOverflow) return;
+            e.stopPropagation();
+            if (e.deltaY > 0) handleScrollDown();
+            else if (e.deltaY < 0) handleScrollUp();
+          }}
+          className="ml-auto w-[340px] sm:w-[370px] max-w-full mb-[2px] df-panel px-2.5 py-2 flex flex-col gap-0.5"
+        >
+          {hasOverflow && (
+            <div className="flex items-center justify-between gap-2 pb-1 mb-0.5 border-b border-[#3a2f2a]/80">
               <button
-                key={idx}
                 type="button"
-                onMouseEnter={() => onHoverChoice(idx)}
-                onClick={() => choice.onSelect()}
-                className={`w-full text-left px-4 py-1.5 font-serif text-sm sm:text-base tracking-wide transition cursor-pointer ${
-                  choice.muted
-                    ? isSelected
-                      ? 'text-[#b5aba0] font-semibold'
-                      : 'text-[#847c74] hover:text-[#b5aba0]'
-                    : isSelected
-                    ? 'text-[#f3e6c4] font-semibold'
-                    : 'text-[#d3d3d3]/75 hover:text-[#f3e6c4]'
+                onClick={handleScrollUp}
+                disabled={!canScrollUp}
+                aria-label="Cuộn lên"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-serif tracking-wide border transition ${
+                  canScrollUp
+                    ? 'border-[#c5a059]/60 text-[#f3e6c4] bg-[#1a1316]/80 hover:bg-[#3a1216]/80 cursor-pointer'
+                    : 'border-[#2c2524] text-[#665d58] bg-[#100d10]/50 cursor-not-allowed'
                 }`}
-                style={
-                  isSelected
-                    ? {
-                        background: choice.muted
-                          ? 'radial-gradient(ellipse at center, rgba(64, 56, 54, 0.72) 0%, rgba(30, 26, 26, 0.45) 55%, rgba(15, 10, 12, 0) 100%)'
-                          : 'radial-gradient(ellipse at center, rgba(139, 0, 0, 0.92) 0%, rgba(90, 8, 12, 0.65) 55%, rgba(15, 10, 12, 0) 100%)',
-                        textShadow: choice.muted ? undefined : '0 0 8px rgba(197, 160, 89, 0.55)',
-                      }
-                    : undefined
-                }
               >
-                <div>{choice.label}</div>
-                {choice.hint && (
-                  <div className="text-[11px] font-sans font-normal text-[#968d85] mt-0.5 leading-snug">
-                    ↳ {choice.hint}
-                  </div>
-                )}
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>Lên</span>
               </button>
-            );
-          })}
+              <span className="text-[10px] font-mono text-[#a69888] tracking-wider select-none">
+                {clampedOffset + 1}–{Math.min(totalChoices, clampedOffset + MAX_VISIBLE_INTERACTION_CHOICES)} / {totalChoices}
+              </span>
+            </div>
+          )}
+
+          <div className="space-y-0.5">
+            {visibleChoices.map((choice, localIdx) => {
+              const idx = clampedOffset + localIdx;
+              const isSelected = idx === interactionMenu.selectedIndex;
+              return (
+                <button
+                  key={idx}
+                  type="button"
+                  onMouseEnter={() => onHoverChoice(idx)}
+                  onClick={() => choice.onSelect()}
+                  className={`w-full text-left px-3 py-1.5 font-serif text-sm leading-snug tracking-wide transition cursor-pointer ${
+                    choice.muted
+                      ? isSelected
+                        ? 'text-[#b5aba0] font-semibold'
+                        : 'text-[#847c74] hover:text-[#b5aba0]'
+                      : isSelected
+                      ? 'text-[#f3e6c4] font-semibold'
+                      : 'text-[#d3d3d3]/75 hover:text-[#f3e6c4]'
+                  }`}
+                  style={
+                    isSelected
+                      ? {
+                          background: choice.muted
+                            ? 'radial-gradient(ellipse at center, rgba(64, 56, 54, 0.72) 0%, rgba(30, 26, 26, 0.45) 55%, rgba(15, 10, 12, 0) 100%)'
+                            : 'radial-gradient(ellipse at center, rgba(139, 0, 0, 0.92) 0%, rgba(90, 8, 12, 0.65) 55%, rgba(15, 10, 12, 0) 100%)',
+                          textShadow: choice.muted ? undefined : '0 0 8px rgba(197, 160, 89, 0.55)',
+                        }
+                      : undefined
+                  }
+                >
+                  <div className="break-words">{choice.label}</div>
+                  {choice.hint && (
+                    <div className="text-[11px] font-sans font-normal text-[#968d85] mt-0.5 leading-snug break-words">
+                      ↳ {choice.hint}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {hasOverflow && (
+            <div className="flex items-center justify-between gap-2 pt-1 mt-0.5 border-t border-[#3a2f2a]/80">
+              <button
+                type="button"
+                onClick={handleScrollDown}
+                disabled={!canScrollDown}
+                aria-label="Cuộn xuống"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-serif tracking-wide border transition ${
+                  canScrollDown
+                    ? 'border-[#c5a059]/60 text-[#f3e6c4] bg-[#1a1316]/80 hover:bg-[#3a1216]/80 cursor-pointer'
+                    : 'border-[#2c2524] text-[#665d58] bg-[#100d10]/50 cursor-not-allowed'
+                }`}
+              >
+                <ChevronDown className="w-3.5 h-3.5" />
+                <span>Xuống</span>
+              </button>
+              <span className="text-[10px] font-sans text-[#8a7f75] select-none">
+                {canScrollDown ? `Còn ${maxScrollOffset - clampedOffset} mục bên dưới` : 'Đã tới cuối danh sách'}
+              </span>
+            </div>
+          )}
         </div>
       ) : (
         <div className="ml-auto w-fit min-w-[230px] mb-[2px] df-panel px-3.5 py-2">
