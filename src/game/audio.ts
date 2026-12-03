@@ -83,7 +83,60 @@ class SoundEngine {
   private currentLowMind: boolean = false;
   private bgmIntervalIds: number[] = [];
   private bgmNodes: AudioNode[] = [];
+  private transientBgmCleanups: Set<() => void> = new Set();
   private bgmStep: number = 0;
+
+  private scheduleTransient(
+    source: AudioScheduledSourceNode,
+    chain: AudioNode[],
+    destination: AudioNode,
+    startTime: number,
+    stopTime: number,
+    trackForBgmStop = false
+  ) {
+    let prev: AudioNode = source;
+    for (const node of chain) {
+      prev.connect(node);
+      prev = node;
+    }
+    prev.connect(destination);
+
+    let cleaned = false;
+    const cleanup = (stopSource: boolean) => {
+      if (cleaned) return;
+      cleaned = true;
+      if (trackForBgmStop) {
+        this.transientBgmCleanups.delete(stopAndCleanup);
+      }
+      if (stopSource) {
+        try {
+          source.stop();
+        } catch {
+          // Ignore already stopped sources
+        }
+      }
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore already disconnected
+      }
+      for (const node of chain) {
+        try {
+          node.disconnect();
+        } catch {
+          // Ignore already disconnected
+        }
+      }
+    };
+    const stopAndCleanup = () => cleanup(true);
+
+    if (trackForBgmStop) {
+      this.transientBgmCleanups.add(stopAndCleanup);
+    }
+    source.onended = () => cleanup(false);
+    source.start(startTime);
+    source.stop(stopTime);
+  }
 
   get muted(): boolean {
     return this.settings.muted;
@@ -146,8 +199,14 @@ class SoundEngine {
       if (this.ctx.state === 'running') {
         this.ctx.suspend().catch(() => {});
       }
-    } else if (!this.settings.muted && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+    } else if (!this.settings.muted) {
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      // Recover BGM if a scene transition changed currentBgmMode while the tab was hidden
+      if (this.currentBgmMode && this.bgmNodes.length === 0 && this.bgmIntervalIds.length === 0) {
+        this.unlockAndResume();
+      }
     }
   }
 
@@ -210,6 +269,10 @@ class SoundEngine {
       window.clearInterval(id);
     }
     this.bgmIntervalIds = [];
+    for (const cleanup of Array.from(this.transientBgmCleanups)) {
+      cleanup();
+    }
+    this.transientBgmCleanups.clear();
     for (const node of this.bgmNodes) {
       try {
         if ('stop' in node && typeof (node as AudioScheduledSourceNode).stop === 'function') {
@@ -284,11 +347,7 @@ class SoundEngine {
           g.gain.setValueAtTime(0.001, now);
           g.gain.linearRampToValueAtTime(0.06, now + 0.9);
           g.gain.exponentialRampToValueAtTime(0.001, now + 3.4);
-          osc.connect(filter);
-          filter.connect(g);
-          g.connect(this.bgmGain!);
-          osc.start(now);
-          osc.stop(now + 3.5);
+          this.scheduleTransient(osc, [filter, g], this.bgmGain!, now, now + 3.5, true);
         });
       }, 3600);
       this.bgmIntervalIds.push(id);
@@ -364,10 +423,7 @@ class SoundEngine {
             hb.frequency.exponentialRampToValueAtTime(24, now + offset + 0.14);
             hg.gain.setValueAtTime(idx === 0 ? 0.26 : 0.18, now + offset);
             hg.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.16);
-            hb.connect(hg);
-            hg.connect(this.bgmGain!);
-            hb.start(now + offset);
-            hb.stop(now + offset + 0.17);
+            this.scheduleTransient(hb, [hg], this.bgmGain!, now + offset, now + offset + 0.17, true);
           });
         }
         // Subtle water drop every 3s
@@ -380,10 +436,7 @@ class SoundEngine {
           drop.frequency.exponentialRampToValueAtTime(pitch * 1.45, now + 0.07);
           dg.gain.setValueAtTime(0.06, now);
           dg.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-          drop.connect(dg);
-          dg.connect(this.bgmGain);
-          drop.start(now);
-          drop.stop(now + 0.17);
+          this.scheduleTransient(drop, [dg], this.bgmGain, now, now + 0.17, true);
         }
         // Distant iron chain chime every 7s
         if (this.bgmStep % 7 === 0) {
@@ -394,10 +447,7 @@ class SoundEngine {
             chain.frequency.setValueAtTime(cf, now + i * 0.08);
             cg.gain.setValueAtTime(0.04, now + i * 0.08);
             cg.gain.exponentialRampToValueAtTime(0.001, now + i * 0.08 + 0.45);
-            chain.connect(cg);
-            cg.connect(this.bgmGain!);
-            chain.start(now + i * 0.08);
-            chain.stop(now + i * 0.08 + 0.46);
+            this.scheduleTransient(chain, [cg], this.bgmGain!, now + i * 0.08, now + i * 0.08 + 0.46, true);
           });
         }
       }, 1000);
@@ -426,10 +476,7 @@ class SoundEngine {
         kick.frequency.exponentialRampToValueAtTime(32, now + 0.12);
         kg.gain.setValueAtTime(isBoss ? 0.34 : 0.26, now);
         kg.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-        kick.connect(kg);
-        kg.connect(this.bgmGain);
-        kick.start(now);
-        kick.stop(now + 0.15);
+        this.scheduleTransient(kick, [kg], this.bgmGain, now, now + 0.15, true);
       }
 
       // Metallic snare / anvil hit on offbeats
@@ -442,11 +489,7 @@ class SoundEngine {
         const sg = this.ctx.createGain();
         sg.gain.setValueAtTime(isBoss ? 0.14 : 0.1, now);
         sg.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-        sn.connect(sf);
-        sf.connect(sg);
-        sg.connect(this.bgmGain);
-        sn.start(now);
-        sn.stop(now + 0.09);
+        this.scheduleTransient(sn, [sf, sg], this.bgmGain, now, now + 0.09, true);
       }
 
       // Gritty bass ostinato
@@ -460,11 +503,7 @@ class SoundEngine {
       bf.frequency.setValueAtTime(isBoss ? 360 : 280, now);
       bg.gain.setValueAtTime(0.14, now);
       bg.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
-      bass.connect(bf);
-      bf.connect(bg);
-      bg.connect(this.bgmGain);
-      bass.start(now);
-      bass.stop(now + 0.22);
+      this.scheduleTransient(bass, [bf, bg], this.bgmGain, now, now + 0.22, true);
 
       // Boss choir/organ stab every 8 steps
       if (isBoss && step % 8 === 0) {
@@ -479,11 +518,7 @@ class SoundEngine {
           cf.frequency.setValueAtTime(840, now);
           cg.gain.setValueAtTime(0.075, now);
           cg.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
-          choir.connect(cf);
-          cf.connect(cg);
-          cg.connect(this.bgmGain!);
-          choir.start(now);
-          choir.stop(now + 0.86);
+          this.scheduleTransient(choir, [cf, cg], this.bgmGain!, now, now + 0.86, true);
         });
       }
     }, intervalMs);
@@ -493,6 +528,7 @@ class SoundEngine {
   public playSfx(type: SfxType, opts?: { isCrit?: boolean; legPenalty?: number }) {
     const ctx = this.ensureCtx();
     if (!ctx || !this.sfxGain) return;
+    const sfxDest = this.sfxGain;
     const now = ctx.currentTime;
 
     if (type === 'step') {
@@ -504,10 +540,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(30, now + 0.055);
       g.gain.setValueAtTime(0.09, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.065);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.065);
       return;
     }
 
@@ -519,10 +552,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(240, now + 0.025);
       g.gain.setValueAtTime(0.06, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.028);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.03);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.03);
       return;
     }
 
@@ -534,10 +564,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(740, now + 0.05);
       g.gain.setValueAtTime(0.08, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.07);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.07);
       return;
     }
 
@@ -551,11 +578,7 @@ class SoundEngine {
       const ng = ctx.createGain();
       ng.gain.setValueAtTime(opts?.isCrit ? 0.22 : 0.14, now);
       ng.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-      noise.connect(nf);
-      nf.connect(ng);
-      ng.connect(this.sfxGain);
-      noise.start(now);
-      noise.stop(now + 0.16);
+      this.scheduleTransient(noise, [nf, ng], sfxDest, now, now + 0.16);
 
       const ring = ctx.createOscillator();
       const rg = ctx.createGain();
@@ -564,10 +587,7 @@ class SoundEngine {
       ring.frequency.exponentialRampToValueAtTime(410, now + 0.16);
       rg.gain.setValueAtTime(0.11, now);
       rg.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
-      ring.connect(rg);
-      rg.connect(this.sfxGain);
-      ring.start(now);
-      ring.stop(now + 0.18);
+      this.scheduleTransient(ring, [rg], sfxDest, now, now + 0.18);
       return;
     }
 
@@ -579,10 +599,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(28, now + 0.26);
       g.gain.setValueAtTime(0.28, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.29);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.29);
 
       const noise = ctx.createBufferSource();
       noise.buffer = this.getNoiseBuffer(ctx);
@@ -592,11 +609,7 @@ class SoundEngine {
       const ng = ctx.createGain();
       ng.gain.setValueAtTime(0.2, now);
       ng.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-      noise.connect(nf);
-      nf.connect(ng);
-      ng.connect(this.sfxGain);
-      noise.start(now);
-      noise.stop(now + 0.23);
+      this.scheduleTransient(noise, [nf, ng], sfxDest, now, now + 0.23);
       return;
     }
 
@@ -609,10 +622,7 @@ class SoundEngine {
         osc.frequency.exponentialRampToValueAtTime(480, now + delay + 0.08);
         g.gain.setValueAtTime(0.11, now + delay);
         g.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.09);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + delay);
-        osc.stop(now + delay + 0.095);
+        this.scheduleTransient(osc, [g], sfxDest, now + delay, now + delay + 0.095);
       });
       return;
     }
@@ -626,10 +636,7 @@ class SoundEngine {
         osc.frequency.exponentialRampToValueAtTime(freq * 0.85, now + idx * 0.035 + 0.28);
         g.gain.setValueAtTime(0.09, now + idx * 0.035);
         g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.035 + 0.29);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + idx * 0.035);
-        osc.stop(now + idx * 0.035 + 0.3);
+        this.scheduleTransient(osc, [g], sfxDest, now + idx * 0.035, now + idx * 0.035 + 0.3);
       });
       return;
     }
@@ -642,10 +649,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(42, now + 0.11);
       g.gain.setValueAtTime(0.2, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.13);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.13);
       return;
     }
 
@@ -658,10 +662,7 @@ class SoundEngine {
         osc.frequency.exponentialRampToValueAtTime(26, now + idx * 0.04 + 0.16);
         g.gain.setValueAtTime(0.2, now + idx * 0.04);
         g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.04 + 0.17);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + idx * 0.04);
-        osc.stop(now + idx * 0.04 + 0.18);
+        this.scheduleTransient(osc, [g], sfxDest, now + idx * 0.04, now + idx * 0.04 + 0.18);
       });
       const noise = ctx.createBufferSource();
       noise.buffer = this.getNoiseBuffer(ctx);
@@ -671,11 +672,7 @@ class SoundEngine {
       const ng = ctx.createGain();
       ng.gain.setValueAtTime(0.18, now);
       ng.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
-      noise.connect(nf);
-      nf.connect(ng);
-      ng.connect(this.sfxGain);
-      noise.start(now);
-      noise.stop(now + 0.23);
+      this.scheduleTransient(noise, [nf, ng], sfxDest, now, now + 0.23);
       return;
     }
 
@@ -687,10 +684,7 @@ class SoundEngine {
         osc.frequency.setValueAtTime(f, now + idx * 0.045);
         g.gain.setValueAtTime(0.09, now + idx * 0.045);
         g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.045 + 0.14);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + idx * 0.045);
-        osc.stop(now + idx * 0.045 + 0.15);
+        this.scheduleTransient(osc, [g], sfxDest, now + idx * 0.045, now + idx * 0.045 + 0.15);
       });
       return;
     }
@@ -703,10 +697,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(1120, now + 0.14);
       g.gain.setValueAtTime(0.14, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.17);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.17);
       return;
     }
 
@@ -718,10 +709,7 @@ class SoundEngine {
         osc.frequency.setValueAtTime(f, now + idx * 0.055);
         g.gain.setValueAtTime(0.11, now + idx * 0.055);
         g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.055 + 0.22);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + idx * 0.055);
-        osc.stop(now + idx * 0.055 + 0.24);
+        this.scheduleTransient(osc, [g], sfxDest, now + idx * 0.055, now + idx * 0.055 + 0.24);
       });
       return;
     }
@@ -734,10 +722,7 @@ class SoundEngine {
         osc.frequency.setValueAtTime(f, now);
         g.gain.setValueAtTime(idx === 0 ? 0.12 : 0.08, now);
         g.gain.exponentialRampToValueAtTime(0.001, now + 0.72);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now);
-        osc.stop(now + 0.75);
+        this.scheduleTransient(osc, [g], sfxDest, now, now + 0.75);
       });
       return;
     }
@@ -750,10 +735,7 @@ class SoundEngine {
       osc.frequency.exponentialRampToValueAtTime(22, now + 0.32);
       g.gain.setValueAtTime(0.26, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
-      osc.connect(g);
-      g.connect(this.sfxGain);
-      osc.start(now);
-      osc.stop(now + 0.35);
+      this.scheduleTransient(osc, [g], sfxDest, now, now + 0.35);
       return;
     }
 
@@ -765,10 +747,7 @@ class SoundEngine {
         osc.frequency.setValueAtTime(freq, now + idx * 0.06);
         g.gain.setValueAtTime(0.11, now + idx * 0.06);
         g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.06 + 0.24);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + idx * 0.06);
-        osc.stop(now + idx * 0.06 + 0.25);
+        this.scheduleTransient(osc, [g], sfxDest, now + idx * 0.06, now + idx * 0.06 + 0.25);
       });
       return;
     }
@@ -783,10 +762,7 @@ class SoundEngine {
         osc.frequency.exponentialRampToValueAtTime(freq * 1.12, now + idx * 0.018 + 0.09);
         g.gain.setValueAtTime(idx === 0 ? 0.14 : 0.11, now + idx * 0.018);
         g.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.018 + 0.18);
-        osc.connect(g);
-        g.connect(this.sfxGain!);
-        osc.start(now + idx * 0.018);
-        osc.stop(now + idx * 0.018 + 0.19);
+        this.scheduleTransient(osc, [g], sfxDest, now + idx * 0.018, now + idx * 0.018 + 0.19);
       });
       return;
     }
@@ -802,11 +778,7 @@ class SoundEngine {
       const ng = ctx.createGain();
       ng.gain.setValueAtTime(0.13, now);
       ng.gain.exponentialRampToValueAtTime(0.001, now + 0.17);
-      noise.connect(nf);
-      nf.connect(ng);
-      ng.connect(this.sfxGain);
-      noise.start(now);
-      noise.stop(now + 0.18);
+      this.scheduleTransient(noise, [nf, ng], sfxDest, now, now + 0.18);
       return;
     }
 
@@ -818,10 +790,7 @@ class SoundEngine {
     osc.frequency.linearRampToValueAtTime(46, now + 0.18);
     g.gain.setValueAtTime(0.19, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
-    osc.connect(g);
-    g.connect(this.sfxGain);
-    osc.start(now);
-    osc.stop(now + 0.21);
+    this.scheduleTransient(osc, [g], sfxDest, now, now + 0.21);
   }
 
   // Backward-compatible legacy helpers

@@ -8,7 +8,37 @@ export default defineConfig(() => {
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'vendor',
+                test: /node_modules/,
+                priority: 30,
+              },
+              {
+                name: 'pixel-art',
+                test: /src[\\/]game[\\/]pixelArt\.ts$/,
+                priority: 25,
+              },
+              {
+                name: 'game-core',
+                test: /src[\\/]game[\\/]/,
+                priority: 20,
+              },
+              {
+                name: 'ui-modals',
+                test: /src[\\/]components[\\/](InventoryModal|HexenModal|LoreModal|SystemModals)\.tsx$/,
+                priority: 15,
+              },
+            ],
+          },
+        },
       },
     },
     server: {

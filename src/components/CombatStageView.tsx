@@ -76,7 +76,7 @@ export interface CombatStageViewProps {
   onVictoryExit?: () => void;
 }
 
-export const CombatStageView: React.FC<CombatStageViewProps> = ({
+export const CombatStageView: React.FC<CombatStageViewProps> = React.memo(({
   combatStageCanvasRef,
   combatEngine,
   activeCombatEnemy,
@@ -871,4 +871,4 @@ export const CombatStageView: React.FC<CombatStageViewProps> = ({
       {coinTossNode}
     </div>
   );
-};
+});

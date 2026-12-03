@@ -26,7 +26,7 @@ interface DungeonMapViewportProps {
   player: PlayerState;
   playerPos: { x: number; y: number };
   trailCoords: Array<{ x: number; y: number }>;
-  animTick: number;
+  animTick?: number;
   isInteractivePaused: boolean;
   riftElixirCollected?: boolean;
   filmGrainEnabled?: boolean;
@@ -131,9 +131,26 @@ export function getParkedCompanionSpots(
   return spots;
 }
 
-function isNpcTileActive(tile: TILE, player: PlayerState, looted: boolean): boolean {
+interface StaticPointLight {
+  x: number;
+  y: number;
+  color: string;
+  coreColor?: string;
+  radius: number;
+  isWallCandle?: boolean;
+}
+
+const EMPTY_SEVERED_SET = new Set<string>();
+
+function isNpcTileActive(
+  tile: TILE,
+  player: PlayerState,
+  looted: boolean,
+  precomputedDismissedIds?: Set<string>
+): boolean {
   const lifecycle = player.npcLifecycle || {};
-  const dismissedIds = new Set((player.dismissedCompanions || []).map((c) => c.id));
+  const dismissedIds =
+    precomputedDismissedIds ?? new Set((player.dismissedCompanions || []).map((c) => c.id));
   if (tile === TILE.NPC_SMUGGLER) {
     return !player.npcFlags?.smugglerClosed;
   }
@@ -177,13 +194,13 @@ function isNpcTileActive(tile: TILE, player: PlayerState, looted: boolean): bool
   return true;
 }
 
-export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
+export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = React.memo(({
   room,
   worldSeed,
   player,
   playerPos,
   trailCoords,
-  animTick,
+  animTick: propAnimTick,
   isInteractivePaused,
   riftElixirCollected = false,
   filmGrainEnabled = true,
@@ -194,9 +211,19 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<{
     cacheKey: string;
+    gridRef: TILE[][];
     canvas: HTMLCanvasElement;
   } | null>(null);
+  const losCacheRef = useRef<{
+    key: string;
+    gridRef: TILE[][];
+    visibleCoords: Set<string>;
+    staticPointLights: StaticPointLight[];
+    secretMaskSet: Set<string>;
+    secretMaskCoords: Array<[number, number]>;
+  } | null>(null);
   const grainCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const grainPatternRef = useRef<CanvasPattern | null>(null);
 
   // ResizeObserver: force <canvas> to cover 100% of the antique bronze viewport with zero black letterbox margins
   useEffect(() => {
@@ -281,15 +308,13 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
     }
   }, [room.id, room.enemies, playerPos.x, playerPos.y, isInteractivePaused]);
 
-
-
   const renderStateRef = useRef({
     room,
     worldSeed,
     player,
     playerPos,
     trailCoords,
-    animTick,
+    propAnimTick,
     riftElixirCollected,
     filmGrainEnabled,
   });
@@ -299,27 +324,33 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
     player,
     playerPos,
     trailCoords,
-    animTick,
+    propAnimTick,
     riftElixirCollected,
     filmGrainEnabled,
   };
 
-  // Smooth Delta-Time Render Loop with Offscreen Static Layer + Camera Translation + Bresenham LOS
+  // Smooth Delta-Time Render Loop with Offscreen Static Layer + Camera Translation + Cached Bresenham LOS
   useEffect(() => {
     let rafId = 0;
     let lastTime = performance.now();
 
     const renderFrame = (now: number) => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastTime = now;
+        rafId = requestAnimationFrame(renderFrame);
+        return;
+      }
       const {
         room,
         worldSeed,
         player,
         playerPos,
         trailCoords,
-        animTick,
+        propAnimTick,
         riftElixirCollected,
         filmGrainEnabled,
       } = renderStateRef.current;
+      const animTick = propAnimTick ?? (Math.floor(now / 95) % 10000);
       const dt = Math.min(0.064, Math.max(0.001, (now - lastTime) / 1000));
       lastTime = now;
 
@@ -343,10 +374,13 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
           const viewW = canvas.width;
           const viewH = canvas.height;
 
-          // Build or reuse Offscreen Static Tile Layer
-          const hasBloodThrone = room.grid.some((row) => row.includes(TILE.BLOOD_THRONE));
-          const cacheKey = `${worldSeed || ''}_${room.id}_${roomW}x${roomH}_${room.secretWallBlown}_${room.shortcutOpened}_${hasBloodThrone}_${room.lootedCoords.join('|')}`;
-          if (!offscreenRef.current || offscreenRef.current.cacheKey !== cacheKey) {
+          // Build or reuse Offscreen Static Tile Layer (keyed by grid reference + lootedCoords so we avoid scanning grid every frame)
+          const cacheKey = `${worldSeed || ''}_${room.id}_${roomW}x${roomH}_${room.secretWallBlown}_${room.shortcutOpened}_${room.lootedCoords.join('|')}`;
+          if (
+            !offscreenRef.current ||
+            offscreenRef.current.cacheKey !== cacheKey ||
+            offscreenRef.current.gridRef !== room.grid
+          ) {
             const offCanvas = document.createElement('canvas');
             offCanvas.width = worldPxW;
             offCanvas.height = worldPxH;
@@ -475,7 +509,7 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
                 }
               }
             }
-            offscreenRef.current = { cacheKey, canvas: offCanvas };
+            offscreenRef.current = { cacheKey, gridRef: room.grid, canvas: offCanvas };
           }
 
           // Compute clamped Camera Offset centered on interpolated player position
@@ -526,7 +560,7 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
           // 1. Blit Cached Static Tile Layer
           ctx.drawImage(offscreenRef.current.canvas, 0, 0);
 
-          // Compute Bresenham Line-of-Sight Visibility Set driven by Dynamic Torchlight (torchTimer)
+          // Compute & cache Bresenham Line-of-Sight Visibility Set driven by Dynamic Torchlight (torchTimer)
           const torchTimer = Math.max(0, player.torchTimer ?? 0);
           const torchMax = Math.max(1, player.torchMaxTimer ?? 120);
           const torchRatio = Math.max(0, Math.min(1, torchTimer / torchMax));
@@ -542,73 +576,96 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
             ? 2.1 + (torchRatio / 0.3) * (baseIndoorRadius - 2.1)
             : baseIndoorRadius;
 
-          const secretHiddenSet = new Set<string>(
-            !room.secretWallBlown ? room.secretChamberCoords || [] : []
-          );
-          const visibleCoords = new Set<string>();
-          const staticPointLights: Array<{
-            x: number;
-            y: number;
-            color: string;
-            coreColor?: string;
-            radius: number;
-            isWallCandle?: boolean;
-          }> = [];
-
-          for (let y = 0; y < roomH; y++) {
-            for (let x = 0; x < roomW; x++) {
-              const coordStr = `${x},${y}`;
-              const dist = Math.hypot(x - playerPos.x, y - playerPos.y);
-              if (dist <= sightRadius + 0.6 && hasLineOfSight(room.grid, playerPos.x, playerPos.y, x, y)) {
-                visibleCoords.add(coordStr);
-              }
-              const t = room.grid[y][x];
-              if (t === TILE.HEXEN_ALTAR) {
-                staticPointLights.push({
-                  x,
-                  y,
-                  color: 'rgba(168, 85, 247, 0.36)',
-                  coreColor: 'rgba(185, 28, 28, 0.28)',
-                  radius: tileW * 3.1,
-                });
-              } else if (t === TILE.VOID_RIFT) {
-                staticPointLights.push({
-                  x,
-                  y,
-                  color: 'rgba(168, 85, 247, 0.42)',
-                  coreColor: 'rgba(232, 121, 249, 0.22)',
-                  radius: tileW * 3.4,
-                });
-              } else if (t === TILE.BLOOD_THRONE) {
-                staticPointLights.push({
-                  x,
-                  y,
-                  color: 'rgba(153, 27, 27, 0.36)',
-                  coreColor: 'rgba(220, 38, 38, 0.24)',
-                  radius: tileW * 3.0,
-                });
-              } else if (
-                !room.isExterior &&
-                t === TILE.WALL &&
-                !secretHiddenSet.has(coordStr) &&
-                y + 1 < roomH &&
-                !secretHiddenSet.has(`${x},${y + 1}`) &&
-                room.grid[y + 1][x] !== TILE.WALL &&
-                room.grid[y + 1][x] !== TILE.CRACKED_WALL &&
-                room.grid[y + 1][x] !== TILE.VOID &&
-                (x * 31 + y * 17) % 11 === 0
-              ) {
-                staticPointLights.push({
-                  x,
-                  y,
-                  color: 'rgba(245, 158, 11, 0.24)',
-                  coreColor: 'rgba(254, 240, 138, 0.48)',
-                  radius: tileW * 2.15,
-                  isWallCandle: true,
-                });
+          const losKey = `${room.id}_${playerPos.x},${playerPos.y}_${sightRadius.toFixed(2)}_${room.secretWallBlown}_${room.shortcutOpened}`;
+          if (
+            !losCacheRef.current ||
+            losCacheRef.current.key !== losKey ||
+            losCacheRef.current.gridRef !== room.grid
+          ) {
+            const secretMaskSet = new Set<string>(
+              !room.secretWallBlown ? room.secretChamberCoords || [] : []
+            );
+            const secretMaskCoords: Array<[number, number]> = [];
+            for (const coordStr of secretMaskSet) {
+              const [sxStr, syStr] = coordStr.split(',');
+              const sx = Number(sxStr);
+              const sy = Number(syStr);
+              if (Number.isFinite(sx) && Number.isFinite(sy)) {
+                secretMaskCoords.push([sx, sy]);
               }
             }
+
+            const visibleCoords = new Set<string>();
+            const staticPointLights: StaticPointLight[] = [];
+
+            for (let y = 0; y < roomH; y++) {
+              for (let x = 0; x < roomW; x++) {
+                const coordStr = `${x},${y}`;
+                const dist = Math.hypot(x - playerPos.x, y - playerPos.y);
+                if (dist <= sightRadius + 0.6 && hasLineOfSight(room.grid, playerPos.x, playerPos.y, x, y)) {
+                  visibleCoords.add(coordStr);
+                }
+                const t = room.grid[y][x];
+                if (t === TILE.HEXEN_ALTAR) {
+                  staticPointLights.push({
+                    x,
+                    y,
+                    color: 'rgba(168, 85, 247, 0.36)',
+                    coreColor: 'rgba(185, 28, 28, 0.28)',
+                    radius: tileW * 3.1,
+                  });
+                } else if (t === TILE.VOID_RIFT) {
+                  staticPointLights.push({
+                    x,
+                    y,
+                    color: 'rgba(168, 85, 247, 0.42)',
+                    coreColor: 'rgba(232, 121, 249, 0.22)',
+                    radius: tileW * 3.4,
+                  });
+                } else if (t === TILE.BLOOD_THRONE) {
+                  staticPointLights.push({
+                    x,
+                    y,
+                    color: 'rgba(153, 27, 27, 0.36)',
+                    coreColor: 'rgba(220, 38, 38, 0.24)',
+                    radius: tileW * 3.0,
+                  });
+                } else if (
+                  !room.isExterior &&
+                  t === TILE.WALL &&
+                  !secretMaskSet.has(coordStr) &&
+                  y + 1 < roomH &&
+                  !secretMaskSet.has(`${x},${y + 1}`) &&
+                  room.grid[y + 1][x] !== TILE.WALL &&
+                  room.grid[y + 1][x] !== TILE.CRACKED_WALL &&
+                  room.grid[y + 1][x] !== TILE.VOID &&
+                  (x * 31 + y * 17) % 11 === 0
+                ) {
+                  staticPointLights.push({
+                    x,
+                    y,
+                    color: 'rgba(245, 158, 11, 0.24)',
+                    coreColor: 'rgba(254, 240, 138, 0.48)',
+                    radius: tileW * 2.15,
+                    isWallCandle: true,
+                  });
+                }
+              }
+            }
+
+            losCacheRef.current = {
+              key: losKey,
+              gridRef: room.grid,
+              visibleCoords,
+              staticPointLights,
+              secretMaskSet,
+              secretMaskCoords,
+            };
           }
+
+          const { visibleCoords, staticPointLights, secretMaskSet, secretMaskCoords } =
+            losCacheRef.current;
+          const dismissedIds = new Set((player.dismissedCompanions || []).map((c) => c.id));
 
           // 1B. Floor-Level 3x3 Sunken Ritual Circles (Walkable, glows brightly when player stands inside 3x3)
           for (let y = 0; y < roomH; y++) {
@@ -772,7 +829,7 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
               const meta = npcSpriteMeta[t];
               if (meta) {
                 const cKey = `${x},${y}`;
-                if (!isNpcTileActive(t, player, room.lootedCoords.includes(cKey))) {
+                if (!isNpcTileActive(t, player, room.lootedCoords.includes(cKey), dismissedIds)) {
                   continue;
                 }
                 const px = x * tileW;
@@ -795,7 +852,7 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
                       py,
                       tileW,
                       tileH * 2,
-                      new Set(),
+                      EMPTY_SEVERED_SET,
                       false,
                       false,
                       false,
@@ -1247,18 +1304,10 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
           ctx.restore();
 
           // 3B. Secret Chamber Solid #060508 Mask (conceals hidden rooms behind Cracked Walls until blown open)
-          const secretMaskSet = new Set<string>(
-            !room.secretWallBlown ? room.secretChamberCoords || [] : []
-          );
-          if (!room.secretWallBlown && secretMaskSet.size > 0) {
+          if (!room.secretWallBlown && secretMaskCoords.length > 0) {
             ctx.fillStyle = '#060508';
-            for (const coordStr of secretMaskSet) {
-              const [sxStr, syStr] = coordStr.split(',');
-              const sx = Number(sxStr);
-              const sy = Number(syStr);
-              if (Number.isFinite(sx) && Number.isFinite(sy)) {
-                ctx.fillRect(sx * tileW, sy * tileH, tileW, tileH);
-              }
+            for (const [sx, sy] of secretMaskCoords) {
+              ctx.fillRect(sx * tileW, sy * tileH, tileW, tileH);
             }
           }
 
@@ -1399,18 +1448,18 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
             else if (t === TILE.SHORTCUT_GATE && !room.shortcutOpened) promptLabel = '[F] Mở Cổng Tắt';
             else if (t === TILE.NPC_PRIEST) promptLabel = '[F] Giáo Sĩ Mù';
             else if (t === TILE.NPC_SMUGGLER && !player.npcFlags.smugglerClosed) promptLabel = '[F] Mặc Cả';
-            else if (t === TILE.NPC_PRISONER && isNpcTileActive(t, player, false)) promptLabel = '[F] Cứu Tù Nhân';
+            else if (t === TILE.NPC_PRISONER && isNpcTileActive(t, player, false, dismissedIds)) promptLabel = '[F] Cứu Tù Nhân';
             else if (t === TILE.NPC_CHILD_12) promptLabel = '[F] Thánh Tử 12';
-            else if (t === TILE.NPC_BROKEN_KNIGHT && isNpcTileActive(t, player, false)) promptLabel = '[F] Kỵ Sĩ Gãy Chân';
+            else if (t === TILE.NPC_BROKEN_KNIGHT && isNpcTileActive(t, player, false, dismissedIds)) promptLabel = '[F] Kỵ Sĩ Gãy Chân';
             else if (t === TILE.NPC_SMITH) promptLabel = '[F] Huyết Rèn';
             else if (t === TILE.NPC_GLASS_LADY) promptLabel = '[F] Lồng Kính';
             else if (t === TILE.NPC_PHYSICIAN) promptLabel = '[F] Lão Thần Y';
             else if (t === TILE.NPC_CHRONICLER) promptLabel = '[F] Kẻ Chép Sử';
-            else if (t === TILE.NPC_RECRUIT_KNIGHT && isNpcTileActive(t, player, room.lootedCoords.includes(cKey)))
+            else if (t === TILE.NPC_RECRUIT_KNIGHT && isNpcTileActive(t, player, room.lootedCoords.includes(cKey), dismissedIds))
               promptLabel = '[F] Kẻ Gác Mộ Garrick';
-            else if (t === TILE.NPC_RECRUIT_NUN && isNpcTileActive(t, player, room.lootedCoords.includes(cKey)))
+            else if (t === TILE.NPC_RECRUIT_NUN && isNpcTileActive(t, player, room.lootedCoords.includes(cKey), dismissedIds))
               promptLabel = '[F] Nữ Tu Oan Khuất Agnes';
-            else if (t === TILE.NPC_RECRUIT_HUNTER && isNpcTileActive(t, player, room.lootedCoords.includes(cKey)))
+            else if (t === TILE.NPC_RECRUIT_HUNTER && isNpcTileActive(t, player, room.lootedCoords.includes(cKey), dismissedIds))
               promptLabel = '[F] Gã Săn Di Vật Crow';
             else if (t === TILE.VOID_RIFT) promptLabel = '[F] Vết Rách & Thánh Tử 13';
             else if (t === TILE.BLOOD_THRONE) promptLabel = '[F] Ngai Vàng Máu';
@@ -1501,11 +1550,14 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
               }
               gCtx.putImageData(imgData, 0, 0);
               grainCanvasRef.current = gCanvas;
+              grainPatternRef.current = null;
             }
-            const gPat = ctx.createPattern(grainCanvasRef.current, 'repeat');
-            if (gPat) {
+            if (!grainPatternRef.current) {
+              grainPatternRef.current = ctx.createPattern(grainCanvasRef.current, 'repeat');
+            }
+            if (grainPatternRef.current) {
               ctx.save();
-              ctx.fillStyle = gPat;
+              ctx.fillStyle = grainPatternRef.current;
               ctx.fillRect(0, 0, viewW, viewH);
               ctx.restore();
             }
@@ -1540,4 +1592,4 @@ export const DungeonMapViewport: React.FC<DungeonMapViewportProps> = ({
       />
     </div>
   );
-};
+});

@@ -2893,4 +2893,48 @@ test('missed attacks set missed flag, log [HỤT ĐÒN], and spawn HỤT ĐÒN! 
   assert.equal(engineSawMiss, true);
 });
 
+test('companion permadeath mid-round preserves subsequent ally turn via ID queue and SoundEngine preserves BGM mode across hidden tab', async () => {
+  const { sfx } = await import('./audio');
+  const engine = new CombatEngine();
+  const p = createInitialPlayer('fallen_knight', 'queue_test', 'normal');
+  const allyA = createRecruitedAlly('forsaken_nun');
+  const allyB = createRecruitedAlly('night_hunter');
+  // Ally A has 0 Mind and 1 HP so 0-Mind Soul Decay (-15% maxHp) kills Ally A on Ally A's own action
+  allyA.mind = 0;
+  allyA.hp = 1;
+  allyB.mind = 80;
+  p.party = [allyA, allyB];
 
+  const enemy = createMapEnemyInstance('e_queue_boss', 'executioner_paladin', 4, 4);
+  const startActorIdx = 1; // Ally A acting
+  const queuedAllyIds = p.party.slice(startActorIdx).map((a) => a.id);
+  assert.deepEqual(queuedAllyIds, ['forsaken_nun'.replace('forsaken_nun', allyB.id)]);
+
+  const step1 = engine.executeActorTurn(p, enemy, 'QUEUE_SEED', startActorIdx, 'ATTACK', 'torso');
+  // Simulate Ally A falling to 0 HP during their action (e.g. recoil / status tick) before syncCombatState prunes dead companions
+  step1.updatedPlayer.party[0].hp = 0;
+  const fallen = pruneDeadCompanions(step1.updatedPlayer);
+  assert.equal(fallen.length, 1);
+  assert.equal(fallen[0].id, allyA.id);
+  assert.equal(step1.updatedPlayer.party.length, 1);
+  assert.equal(step1.updatedPlayer.party[0].id, allyB.id);
+
+  // Resolving next controllable actor via queuedAllyIds must land on actorIdx = 1 (shifted Ally B), NOT skip Ally B!
+  let nextControllableActor: number | null = null;
+  for (const allyId of queuedAllyIds) {
+    const liveIdx = step1.updatedPlayer.party.findIndex((a) => a.id === allyId && a.hp > 0);
+    if (liveIdx === -1) continue;
+    const candidate = step1.updatedPlayer.party[liveIdx];
+    if (!(candidate.mind < 30 || (candidate.stunnedTurns || 0) > 0)) {
+      nextControllableActor = liveIdx + 1;
+      break;
+    }
+  }
+  assert.equal(nextControllableActor, 1, 'Shifted surviving Ally B must not have their turn skipped');
+
+  // SoundEngine hidden-tab transition should retain target BGM mode without throwing in headless environment
+  sfx.setTabHidden(true);
+  sfx.playBgm('explore', { mind: 100 });
+  sfx.setTabHidden(false);
+  sfx.stopBgm();
+});

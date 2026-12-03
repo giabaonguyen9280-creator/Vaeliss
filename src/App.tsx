@@ -897,7 +897,8 @@ export default function App() {
   const hungerStepAccumRef = useRef<number>(0);
 
   // Active combat enemy reference & standalone CombatEngine Manager
-  const combatEngineRef = useRef<CombatEngine>(new CombatEngine());
+  const [combatEngineInstance] = useState<CombatEngine>(() => new CombatEngine());
+  const combatEngineRef = useRef<CombatEngine>(combatEngineInstance);
   const [activeEnemyUid, setActiveEnemyUid] = useState<string | null>(null);
   const activeEnemyUidRef = useRef<string | null>(null);
   activeEnemyUidRef.current = activeEnemyUid;
@@ -945,6 +946,7 @@ export default function App() {
   const vfxTimerRef = useRef<number | null>(null);
   const combatNoticeTimerRef = useRef<number | null>(null);
   const shakeTimerRef = useRef<number | null>(null);
+  const coinTossTimerRef = useRef<number | null>(null);
 
   const markPortraitError = useCallback((url: string) => {
     if (!url || portraitErrorRef.current[url]) return;
@@ -1040,6 +1042,9 @@ export default function App() {
       if (shakeTimerRef.current) {
         window.clearTimeout(shakeTimerRef.current);
       }
+      if (coinTossTimerRef.current) {
+        window.clearTimeout(coinTossTimerRef.current);
+      }
     };
   }, []);
   const [selectedEquipSlot, setSelectedEquipSlot] = useState<EquipSlotKey>('weapon');
@@ -1096,7 +1101,6 @@ export default function App() {
   useEffect(() => {
     playerRef.current = player;
   }, [player]);
-  const [animTick, setAnimTick] = useState<number>(0);
   const [muted, setMuted] = useState<boolean>(() => sfx.getSettings().muted);
   const sanitySecondsRef = useRef<number>(0);
   const [saveSlots, setSaveSlots] = useState<Array<SaveSlotData | null>>([
@@ -1146,26 +1150,28 @@ export default function App() {
       ) {
         return;
       }
-      if (e.key === 'Shift') {
+      if (e.key === 'Shift' && !shiftHeldRef.current) {
         shiftHeldRef.current = true;
         setShiftHeld(true);
       }
     };
     const onUp = (e: KeyboardEvent) => {
-      if (e.key === 'Shift') {
+      if (e.key === 'Shift' && shiftHeldRef.current) {
         shiftHeldRef.current = false;
         setShiftHeld(false);
       }
     };
     const onBlur = () => {
-      shiftHeldRef.current = false;
-      setShiftHeld(false);
+      if (shiftHeldRef.current) {
+        shiftHeldRef.current = false;
+        setShiftHeld(false);
+      }
     };
     const onVisibilityChange = () => {
       const hidden = document.hidden;
       isTabHiddenRef.current = hidden;
       sfx.setTabHidden(hidden);
-      if (hidden) {
+      if (hidden && shiftHeldRef.current) {
         shiftHeldRef.current = false;
         setShiftHeld(false);
       }
@@ -1182,13 +1188,28 @@ export default function App() {
     };
   }, []);
 
-  // Load 5 Save Slots
+  // Load 5 Save Slots (with structural validation so corrupted storage entries cannot crash UI)
   const refreshSaveSlots = useCallback(() => {
     const loaded: Array<SaveSlotData | null> = [0, 1, 2, 3, 4].map((idx) => {
       try {
         const raw = localStorage.getItem(`${CONFIG.SAVE_KEY_PREFIX}${idx}`);
         if (!raw) return null;
-        return JSON.parse(raw) as SaveSlotData;
+        const parsed = JSON.parse(raw) as Partial<SaveSlotData> | null;
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          !parsed.player ||
+          typeof parsed.player.name !== 'string' ||
+          typeof parsed.player.hp !== 'number' ||
+          typeof parsed.player.maxHp !== 'number' ||
+          !parsed.world ||
+          typeof parsed.world.currentRoomId !== 'string' ||
+          !parsed.world.rooms ||
+          typeof parsed.world.rooms !== 'object'
+        ) {
+          return null;
+        }
+        return parsed as SaveSlotData;
       } catch {
         return null;
       }
@@ -1206,13 +1227,6 @@ export default function App() {
     }
   }, [screen]);
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setAnimTick((t) => (t + 1) % 10000);
-    }, EXPLORATION_CONSTANTS.ANIM_TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
-
   // Trigger 3D Gold Coin Toss Modal (Heads / Tails; hold Shift to toss 2 coins simultaneously)
   const triggerCoinToss = useCallback(
     (
@@ -1221,6 +1235,10 @@ export default function App() {
       onResolve: (won: boolean, tier: CoinOutcomeTier) => void,
       onLockpick?: () => void
     ) => {
+      if (coinTossTimerRef.current) {
+        window.clearTimeout(coinTossTimerRef.current);
+        coinTossTimerRef.current = null;
+      }
       const panicking = isPlayerPanicking(playerRef.current);
       if (panicking) {
         const autoSide: 'HEADS' | 'TAILS' = Math.random() < 0.5 ? 'HEADS' : 'TAILS';
@@ -1236,7 +1254,8 @@ export default function App() {
           onLockpick,
         });
         sfx.playSfx('coin_flip');
-        setTimeout(() => {
+        coinTossTimerRef.current = window.setTimeout(() => {
+          coinTossTimerRef.current = null;
           sfx.playSfx('coin_land');
           const rng = new SeededRNG(`${worldRef.current.seed}_panic_coin_${Date.now()}`);
           const won = rng.chance(COIN_TOSS_BALANCING.PANIC_WIN_CHANCE);
@@ -1278,6 +1297,10 @@ export default function App() {
   const handleChooseCoinSide = useCallback(
     (side: 'HEADS' | 'TAILS', tossTwoWithShift: boolean = false) => {
       if (!coinToss || coinToss.flipping || coinToss.resultSide) return;
+      if (coinTossTimerRef.current) {
+        window.clearTimeout(coinTossTimerRef.current);
+        coinTossTimerRef.current = null;
+      }
       const latestPlayer = playerRef.current;
       const canUseLuckyCoin = tossTwoWithShift && (latestPlayer.inventory.lucky_coin || 0) > 0;
       if (canUseLuckyCoin) {
@@ -1297,7 +1320,8 @@ export default function App() {
         useTwoCoinsShift: canUseLuckyCoin,
       });
 
-      setTimeout(() => {
+      coinTossTimerRef.current = window.setTimeout(() => {
+        coinTossTimerRef.current = null;
         sfx.playSfx('coin_land');
         const currentPlayer = playerRef.current;
         const rng = new SeededRNG(`${worldRef.current.seed}_coin_${Date.now()}`);
@@ -1528,7 +1552,7 @@ export default function App() {
   }, []);
 
   // Save / Load
-  const saveToSlot = (slotIdx: number) => {
+  const saveToSlot = (slotIdx: number): boolean => {
     const payload: SaveSlotData = {
       slot: slotIdx,
       timestamp: new Date().toLocaleString('vi-VN'),
@@ -1537,18 +1561,35 @@ export default function App() {
       playerPos,
       world,
     };
-    localStorage.setItem(`${CONFIG.SAVE_KEY_PREFIX}${slotIdx}`, JSON.stringify(payload));
-    refreshSaveSlots();
-    addLog(`Đã khắc ấn ký lưu giữ hành trình vào trang ký ức thứ ${slotIdx + 1}.`);
+    try {
+      localStorage.setItem(`${CONFIG.SAVE_KEY_PREFIX}${slotIdx}`, JSON.stringify(payload));
+      refreshSaveSlots();
+      addLog(`Đã khắc ấn ký lưu giữ hành trình vào trang ký ức thứ ${slotIdx + 1}.`);
+      return true;
+    } catch {
+      addLog(
+        `Không thể khắc ấn ký vào trang thứ ${slotIdx + 1} (bộ nhớ trình duyệt đầy hoặc bị chặn).`
+      );
+      return false;
+    }
   };
 
   const loadFromSlot = (slotIdx: number) => {
     const data = saveSlots[slotIdx];
-    if (!data) return;
+    if (!data || !data.world?.rooms || !data.player) return;
+    if (coinTossTimerRef.current) {
+      window.clearTimeout(coinTossTimerRef.current);
+      coinTossTimerRef.current = null;
+    }
     const restoredSeed = data.seed || data.world?.seed || CONFIG.DEFAULT_SEED;
+    const fallbackRoomId = Object.keys(data.world.rooms)[0] || 'F2_EXTERIOR';
+    const targetRoomId = data.world.rooms[data.world.currentRoomId]
+      ? data.world.currentRoomId
+      : fallbackRoomId;
     const restoredWorld: WorldMapState = {
       ...data.world,
       seed: restoredSeed,
+      currentRoomId: targetRoomId,
     };
     const restoredRoom = restoredWorld.rooms[restoredWorld.currentRoomId];
     const spawnPos = data.playerPos || {
@@ -1575,12 +1616,12 @@ export default function App() {
     };
     const f3RiftRoom = restoredWorld.rooms.F3_R3;
     let restoredRiftElixirCollected = false;
-    if (f3RiftRoom) {
+    if (f3RiftRoom && Array.isArray(f3RiftRoom.grid)) {
       for (let ry = 0; ry < f3RiftRoom.grid.length; ry++) {
         for (let rx = 0; rx < (f3RiftRoom.grid[ry]?.length || 0); rx++) {
           if (
             f3RiftRoom.grid[ry][rx] === TILE.VOID_RIFT &&
-            f3RiftRoom.lootedCoords.includes(`${rx},${ry}`)
+            f3RiftRoom.lootedCoords?.includes(`${rx},${ry}`)
           ) {
             restoredRiftElixirCollected = true;
           }
@@ -1616,7 +1657,11 @@ export default function App() {
   };
 
   const deleteSaveSlot = (slotIdx: number) => {
-    localStorage.removeItem(`${CONFIG.SAVE_KEY_PREFIX}${slotIdx}`);
+    try {
+      localStorage.removeItem(`${CONFIG.SAVE_KEY_PREFIX}${slotIdx}`);
+    } catch {
+      // Ignore storage access errors in restricted/private browsing contexts
+    }
     refreshSaveSlots();
   };
 
@@ -1732,19 +1777,22 @@ export default function App() {
     };
   }, []);
 
+  const isLowMindBgm = player.mind < 30;
+  const activeCombatTemplateId = activeCombatEnemy?.templateId;
   useEffect(() => {
-    if (screen === 'combat' && activeCombatEnemy) {
-      const tpl = CONFIG.ENEMIES[activeCombatEnemy.templateId];
+    const mindArg = isLowMindBgm ? 20 : 100;
+    if (screen === 'combat' && activeCombatTemplateId) {
+      const tpl = CONFIG.ENEMIES[activeCombatTemplateId];
       const isBoss = tpl?.tier === 'boss' || tpl?.tier === 'miniboss';
-      sfx.playBgm(isBoss ? 'boss' : 'combat', { mind: player.mind });
+      sfx.playBgm(isBoss ? 'boss' : 'combat', { mind: mindArg });
     } else if (screen === 'playing') {
-      sfx.playBgm('explore', { mind: player.mind });
+      sfx.playBgm('explore', { mind: mindArg });
     } else if (screen === 'title' || screen === 'prologue') {
-      sfx.playBgm('title', { mind: player.mind });
+      sfx.playBgm('title', { mind: mindArg });
     } else {
       sfx.stopBgm();
     }
-  }, [screen, activeCombatEnemy, player.mind, audioSettings.bgmVolume, audioSettings.muted]);
+  }, [screen, activeCombatTemplateId, isLowMindBgm, audioSettings.bgmVolume, audioSettings.muted]);
 
   // Real-Time 1s Exploration Loop: Dynamic Torchlight Burn + 30s Sanity Decay (+50% faster in pitch darkness)
   useEffect(() => {
@@ -5049,7 +5097,7 @@ export default function App() {
     if (!canRunAiTick) return;
 
     const tickId = window.setInterval(() => {
-      if (isInputLockedRef.current) return;
+      if (isTabHiddenRef.current || isInputLockedRef.current) return;
       const curWorld = worldRef.current;
       const curRoom = curWorld.rooms[curWorld.currentRoomId];
       if (!curRoom) return;
@@ -5067,6 +5115,18 @@ export default function App() {
         isInputLockedRef.current = true;
         setIsInputLocked(true);
         triggerCombat(adjacentChaser);
+        return;
+      }
+
+      // Skip AI evaluation & React state cloning completely in empty/cleared rooms with no active decoys
+      const hasTickableEnemy = curRoom.enemies.some(
+        (e) =>
+          !e.defeated &&
+          !e.isTutorialGatekeeper &&
+          (!e.isFloorBoss || (e.questionTimerMs || 0) > 0)
+      );
+      const hasActiveDecoy = (curRoom.decoys || []).some((d) => d.turnsLeft > 0);
+      if (!hasTickableEnemy && !hasActiveDecoy) {
         return;
       }
 
@@ -5515,6 +5575,8 @@ export default function App() {
         let pCur: PlayerState = JSON.parse(JSON.stringify(playerRef.current));
         let eCur: MapEnemyInstance = JSON.parse(JSON.stringify(startEnemy));
         const startActorIdx = activeActorIdxRef.current;
+        // Snapshot IDs of allies queued after startActorIdx BEFORE step 1 so in-place pruning of fallen allies never skips a living ally's turn
+        const queuedAllyIds = pCur.party.slice(startActorIdx).map((a) => a.id);
         const initTpl = CONFIG.ENEMIES[eCur.templateId] || CONFIG.ENEMIES.fanatic_zealot;
 
         // Synchronize target limb ref immediately before executing the attack
@@ -5614,28 +5676,28 @@ export default function App() {
         // Re-read latest playerRef after await in case non-turn state changed cleanly
         pCur = JSON.parse(JSON.stringify(playerRef.current));
 
-        // 2. Sequentially resolve panicking / stunned living allies following startActorIdx
+        // 2. Sequentially resolve panicking / stunned living allies following startActorIdx (tracked by ID so permadeath array shifts never skip turns)
         let nextControllableActor: number | null = null;
         if (!finalEndingTrigger && !eCur.defeated) {
-          let probeIdx = startActorIdx + 1;
-          while (probeIdx <= pCur.party.length) {
-            const ally = pCur.party[probeIdx - 1];
-            if (!ally || ally.hp <= 0) {
-              probeIdx++;
+          for (const allyId of queuedAllyIds) {
+            const livePartyIdx = pCur.party.findIndex((a) => a.id === allyId && a.hp > 0);
+            if (livePartyIdx === -1) {
               continue;
             }
+            const ally = pCur.party[livePartyIdx];
+            const probeActorIdx = livePartyIdx + 1;
             const mustAuto = ally.mind < 30 || (ally.stunnedTurns || 0) > 0;
             if (!mustAuto) {
-              nextControllableActor = probeIdx;
+              nextControllableActor = probeActorIdx;
               break;
             }
-            syncActiveActorIdx(probeIdx);
+            syncActiveActorIdx(probeActorIdx);
             lastTargetLimb = syncLimbAfterStrike(eCur, lastTargetLimb);
             const autoOut = combatEngineRef.current.executeActorTurn(
               pCur,
               eCur,
               startSeed,
-              probeIdx,
+              probeActorIdx,
               'ATTACK',
               lastTargetLimb
             );
@@ -5670,7 +5732,6 @@ export default function App() {
             );
             if (combatAbortRef.current !== turnRunId) return;
             pCur = JSON.parse(JSON.stringify(playerRef.current));
-            probeIdx++;
           }
 
           // 3. Resolve Enemy Round if no more sane allies remain in this round, then wrap to Actor 0
@@ -6462,13 +6523,34 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const combatStageStateRef = useRef({
+    activeCombatEnemy,
+    currentRoom,
+  });
+  combatStageStateRef.current = {
+    activeCombatEnemy,
+    currentRoom,
+  };
+  const hasActiveCombatEnemy = Boolean(activeCombatEnemy);
+
   // Delta-Time Driven RequestAnimationFrame Combat Loop (Particles, Eased Slash Arcs, Screen Shake, Per-Limb Breathing)
   useEffect(() => {
-    if (screen !== 'combat' || !activeCombatEnemy) return;
+    if (screen !== 'combat' || !hasActiveCombatEnemy) return;
     let rafId = 0;
     let lastTime = performance.now();
 
     const renderLoop = (now: number) => {
+      if (isTabHiddenRef.current) {
+        lastTime = now;
+        rafId = requestAnimationFrame(renderLoop);
+        return;
+      }
+      const { activeCombatEnemy: liveEnemy, currentRoom: liveRoom } = combatStageStateRef.current;
+      if (!liveEnemy) {
+        rafId = requestAnimationFrame(renderLoop);
+        return;
+      }
+
       const dtMs = now - lastTime;
       lastTime = now;
 
@@ -6493,7 +6575,7 @@ export default function App() {
           // Apply Damage-Proportional Screen Shake (Crit = 25px, >500 Dmg = 15px)
           ctx.translate(engine.currentShakeX, engine.currentShakeY);
 
-          const tpl = CONFIG.ENEMIES[activeCombatEnemy.templateId] || CONFIG.ENEMIES.fanatic_zealot;
+          const tpl = CONFIG.ENEMIES[liveEnemy.templateId] || CONFIG.ENEMIES.fanatic_zealot;
           const nowSec = now * 0.001;
 
           // 1. High-Res Floor Backdrop Image (/assets/combat/bg_floor1..3.jpg + vignette) with Dark Gothic Canvas fallback
@@ -6501,14 +6583,14 @@ export default function App() {
             ctx,
             w,
             h,
-            currentRoom.floor,
+            liveRoom.floor,
             nowSec,
-            currentRoom.isExterior ? 'F2_EXTERIOR' : currentRoom.id
+            liveRoom.isExterior ? 'F2_EXTERIOR' : liveRoom.id
           );
 
           // 2. Central High-Res Transparent PNG Monster (with destination-out limb severing) or Dark Gothic Canvas fallback
-          const severedSet = new Set<string>(activeCombatEnemy.severedLimbs);
-          for (const liveLimb of activeCombatEnemy.limbs) {
+          const severedSet = new Set<string>(liveEnemy.severedLimbs);
+          for (const liveLimb of liveEnemy.limbs) {
             if (liveLimb.hp <= 0) severedSet.add(liveLimb.id);
           }
           const animState = engine.getStageAnimState();
@@ -6520,7 +6602,7 @@ export default function App() {
           const enemyY = h * 0.015;
 
           const maskBoxByLimbId = new Map(tpl.limbs.map((l) => [l.id, l.maskBox]));
-          const pngLimbEntries = activeCombatEnemy.limbs.map((l) => ({
+          const pngLimbEntries = liveEnemy.limbs.map((l) => ({
             id: l.id,
             hp: l.hp,
             severed: severedSet.has(l.id) || l.hp <= 0,
@@ -6536,16 +6618,16 @@ export default function App() {
             enemyH,
             severedSet,
             animState === 'enemyHit',
-            activeCombatEnemy.oilCovered,
-            activeCombatEnemy.blindTurns > 0,
-            activeCombatEnemy.telegraphing,
+            liveEnemy.oilCovered,
+            liveEnemy.blindTurns > 0,
+            liveEnemy.telegraphing,
             engine.breathPhase,
-            currentRoom.floor,
+            liveRoom.floor,
             {
               combatSpriteUrl: tpl.combatSpriteUrl,
               limbs: pngLimbEntries,
               nowSec,
-              selectedLimbId: !activeCombatEnemy.defeated ? selectedLimbIdRef.current : undefined,
+              selectedLimbId: !liveEnemy.defeated ? selectedLimbIdRef.current : undefined,
               timeMs: now,
             }
           );
@@ -6610,7 +6692,7 @@ export default function App() {
               member.arms,
               animState === 'playerAttack' && member.actorIdx === liveActorIdx,
               animState === 'playerHit',
-              currentRoom.floor,
+              liveRoom.floor,
               nowSec,
               memberClassDef?.combatSpriteUrl
             );
@@ -6664,13 +6746,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(renderLoop);
     return () => cancelAnimationFrame(rafId);
-  }, [
-    screen,
-    activeCombatEnemy,
-    currentRoom.floor,
-    currentRoom.id,
-    currentRoom.isExterior,
-  ]);
+  }, [screen, hasActiveCombatEnemy]);
 
   const renderCoinTossModal = () => (
     <CoinTossModal
@@ -6903,7 +6979,6 @@ export default function App() {
                 player={player}
                 playerPos={playerPos}
                 trailCoords={trailCoords}
-                animTick={animTick}
                 isInteractivePaused={Boolean(activeModal || coinToss || interactionMenu)}
                 riftElixirCollected={riftElixirCollected}
                 filmGrainEnabled={audioSettings.filmGrainEnabled}
@@ -7076,13 +7151,20 @@ export default function App() {
           });
         }}
         onSaveSlot={(idx) => {
-          saveToSlot(idx);
-          setActiveModal(null);
+          const saved = saveToSlot(idx);
+          if (saved) {
+            setActiveModal(null);
+          }
           setLogOverlayVisible(true);
         }}
         onLoadSlot={(idx) => loadFromSlot(idx)}
         onDeleteSlot={(idx) => deleteSaveSlot(idx)}
         onReturnToTitle={() => {
+          if (coinTossTimerRef.current) {
+            window.clearTimeout(coinTossTimerRef.current);
+            coinTossTimerRef.current = null;
+          }
+          setCoinToss(null);
           setConfirmReturnTitle(false);
           setActiveModal(null);
           setInteractionMenu(null);

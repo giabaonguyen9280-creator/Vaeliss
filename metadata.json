@@ -2,5 +2,5 @@
   "name": "Vaelis – Thung Lũng Xương Tàn",
   "description": "Game nhập vai sinh tồn theo lượt phong cách Dark Fantasy",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }
